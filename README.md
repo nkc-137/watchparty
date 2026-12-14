@@ -39,6 +39,7 @@ It has two parts:
 - 😂 **Emoji reactions** that float over the video
 - 📜 **Chat catch-up** — join at the 40-minute mark and the last 50 messages are waiting for you, with a marker showing where you came in
 - ⏳ **Buffer gate** — nobody starts until everyone has buffered, and if one person stalls mid-film the room parks and resumes together
+- 📺 **Ad gate (Prime)** — when one person gets an ad and the others don't, everyone else pauses until it's over ("Waiting for Kapil's ad to finish…"), so nobody watches ahead
 - 🎯 **Wrong-title detection** — if someone opens a different episode, the room says so and ignores their play/pause/seek instead of dragging everyone to a meaningless timestamp
 - 📶 **Latency badge** + one-click **⟳ resync** to snap back to the host
 - 🗂️ **One party tab** — the party lives in the tab you joined from; watch something else in another tab and it stays out of the room (and the room stays out of it)
@@ -241,7 +242,7 @@ flowchart TB
   (`players/types.ts`). Each adapter reports a `contentId()` and a `title()`
   (what is playing — informational only, never used to gate sync). An optional `isBuffering()`
   feeds the buffer gate; adapters that don't implement it simply never hold the
-  room up. `netflix.ts` uses Netflix's private player API,
+  room up. An optional `isInAd()` (Prime) holds the room through an ad break. `netflix.ts` uses Netflix's private player API,
   `prime.ts`, `tubi.ts`, `pluto.ts`, and `einthusan.ts` drive the standard HTML5 `<video>` (via a
   shared `htmlVideo.ts` helper), and `youtube.ts` uses YouTube's `#movie_player`
   API. Add a service by writing a new
@@ -251,6 +252,10 @@ flowchart TB
   `holdRelease`. Holds always end — on a timeout if someone never recovers
   (`holdTimeoutMs`), on a pause (which cancels), or when a blocker leaves — so
   one bad connection can never freeze the party.
+  An ad is a blocker too (`setReady(false, "ad")`), waited on for up to
+  `adHoldTimeoutMs` (3 min) rather than the buffering timeout. While its own ad
+  plays, a client neither reports nor obeys playback, and a host sends no
+  heartbeats; the server also drops heartbeats for the length of any hold.
 - **Robustness tuning:** Netflix's `seek()` buffers gracefully; Prime's raw
   HTML5 seek is fragile, so its adapter rate-limits/coalesces seeks and avoids
   re-seeking on a plain pause (`minSeekIntervalMs`, `playPauseDriftSec`). Netflix

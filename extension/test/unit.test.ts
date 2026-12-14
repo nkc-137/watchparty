@@ -25,7 +25,15 @@ import { cleanTitle, idFromUrl } from "../src/players/identity";
 import { NETFLIX_ID_PATTERNS } from "../src/players/netflix";
 import { YOUTUBE_ID_PATTERNS } from "../src/players/youtube";
 import { PRIME_ID_PATTERNS } from "../src/players/prime";
-import { parsePrimeElapsed, primeClock } from "../src/players/primeClock";
+import {
+  adLedger,
+  elapsedFromPair,
+  isBareTime,
+  looksLikePrimeTime,
+  parsePrimeElapsed,
+  primeClock,
+} from "../src/players/primeClock";
+import { describeWait } from "../src/chat";
 import { TUBI_ID_PATTERNS } from "../src/players/tubi";
 import { PLUTO_ID_PATTERNS } from "../src/players/pluto";
 import { EINTHUSAN_ID_PATTERNS } from "../src/players/einthusan";
@@ -505,6 +513,45 @@ test("parsePrimeElapsed reads the elapsed half of Prime's time display", () => {
   assert.strictEqual(parsePrimeElapsed(null), null);
 });
 
+test("parsePrimeElapsed reads a remaining-time display when the total is shown", () => {
+  assert.strictEqual(parsePrimeElapsed("-1:32:49 / 1:45:00"), 6300 - 5569);
+  assert.strictEqual(parsePrimeElapsed("-1:32:49/1:45:00"), 6300 - 5569);
+});
+
+test("looksLikePrimeTime spots the time display by its text, and nothing else", () => {
+  assert.ok(looksLikePrimeTime("12:34 / 1:45:23"));
+  assert.ok(looksLikePrimeTime(" 0:05/45:00 "));
+  assert.ok(looksLikePrimeTime("-1:32:49 / 1:45:00"));
+  assert.ok(!looksLikePrimeTime("45:00"), "a bare time could be anything");
+  assert.ok(!looksLikePrimeTime("Episode 3 · 45:00 / Season 1"));
+  assert.ok(!looksLikePrimeTime(""));
+});
+
+test("elapsedFromPair reads Prime's split display, as seen on a live page", () => {
+  // Elapsed 0:20:56 and remaining 1:19:12 in a 6137s stream (129s of ads).
+  assert.strictEqual(elapsedFromPair("0:20:56", "1:19:12", 6137.129), 1256);
+  // Elapsed then total.
+  assert.strictEqual(elapsedFromPair("0:20:56", "1:40:08", 6137.129), 1256);
+  // Remaining first, then total.
+  assert.strictEqual(elapsedFromPair("-1:19:12", "1:40:08", 6137.129), 1256);
+  // Unknown duration: trust the order.
+  assert.strictEqual(elapsedFromPair("0:20:56", "1:19:12", NaN), 1256);
+});
+
+test("elapsedFromPair rejects times that can't be this stream's display", () => {
+  // Adds up to far more than the stream: two unrelated times.
+  assert.strictEqual(elapsedFromPair("1:30:00", "1:45:00", 6137), null);
+  assert.strictEqual(elapsedFromPair("2:00:00", "0:10:00", 6137), null);
+  assert.strictEqual(elapsedFromPair("hello", "1:19:12", 6137), null);
+});
+
+test("isBareTime accepts a lone time and nothing with words around it", () => {
+  assert.ok(isBareTime("0:20:56"));
+  assert.ok(isBareTime(" -1:19:12 "));
+  assert.ok(!isBareTime("kapil jumped to 20:56"));
+  assert.ok(!isBareTime("12:34 / 1:45:23"));
+});
+
 test("primeClock: viewers with and without ads report the same scene identically", () => {
   // Same scene at 10:00 of the title; one stream has 2 minutes of ads spliced in.
   const t = { now: T0 };
@@ -551,6 +598,125 @@ test("primeClock falls back to the stream clock until the display has been read"
   c.observe(500, null, T0);
   assert.strictEqual(c.content(500), 500);
   assert.strictEqual(c.stream(500), 500);
+});
+
+test("primeClock flags an ad while the display is frozen, until it has re-based", () => {
+  const t = { now: T0 };
+  const c = primeClock();
+  let p = playPrime(c, { stream: 600, content: 600, sec: 2, t });
+  assert.strictEqual(c.adActive(), false, "plain playback is not an ad");
+  p = playPrime(c, { ...p, sec: 0, adSec: 5, t });
+  assert.strictEqual(c.adActive(), true, "a frozen display under a running stream is an ad");
+  // Just after the ad the offset hasn't re-based, so positions are still off:
+  // keep reporting the ad until it has.
+  p = playPrime(c, { ...p, sec: 0.5, t });
+  assert.strictEqual(c.adActive(), true, "still in the ad until re-based");
+  p = playPrime(c, { ...p, sec: 3, t });
+  assert.strictEqual(c.adActive(), false);
+  assert.ok(Math.abs(c.content(p.stream) - p.content) < 0.3);
+});
+
+test("primeClock: a seek is not mistaken for an ad", () => {
+  const t = { now: T0 };
+  const c = primeClock();
+  let p = playPrime(c, { stream: 600, content: 600, sec: 2, t });
+  p = playPrime(c, { stream: 1200, content: 1200, sec: 0.5, t }); // jump ahead
+  assert.strictEqual(c.adActive(), false);
+  playPrime(c, { ...p, sec: 3, t });
+  assert.strictEqual(c.takeAdJump(), false, "a seek stays the viewer's seek");
+});
+
+test("primeClock: Prime's ad UI marks the re-base as an ad even with no samples mid-ad", () => {
+  // Some ad breaks hide the time display instead of freezing it.
+  const t = { now: T0 };
+  const c = primeClock();
+  let p = playPrime(c, { stream: 600, content: 600, sec: 2, t });
+  for (let i = 0; i < 120; i++) {
+    p.stream += 0.25;
+    t.now += 250;
+    c.observe(p.stream, null, t.now, true);
+  }
+  // The ad is over: the display is back, ahead of the old offset by 30s.
+  playPrime(c, { ...p, sec: 0.5, t });
+  assert.strictEqual(c.adActive(), true, "held until the clock re-bases");
+  playPrime(c, { ...p, sec: 3, t });
+  assert.strictEqual(c.adActive(), false);
+  assert.strictEqual(c.takeAdJump(), true, "the jump back is the ad, not a seek");
+});
+
+test("primeClock: ad UI that came and went without moving the stream is forgotten", () => {
+  const t = { now: T0 };
+  const c = primeClock();
+  let p = playPrime(c, { stream: 600, content: 600, sec: 2, t });
+  c.observe(p.stream, Math.floor(p.content), t.now, true); // a flash of ad chrome
+  p = playPrime(c, { ...p, sec: 1, t });
+  // A later seek must still count as the viewer's.
+  p = playPrime(c, { stream: 1200, content: 1200, sec: 3, t });
+  assert.strictEqual(c.takeAdJump(), false);
+});
+
+/** Play `sec` seconds of stream at 250ms steps through a ledger. */
+function feed(l: ReturnType<typeof adLedger>, from: number, sec: number, inAd: boolean): number {
+  let t = from;
+  for (let i = 0; i < sec / 0.25; i++) {
+    t += 0.25;
+    l.observe(t, inAd);
+  }
+  return t;
+}
+
+test("adLedger leaves out the ads it timed, and matches an ad-free viewer", () => {
+  const l = adLedger();
+  let t = feed(l, 0, 600, false); // 10 min of film
+  t = feed(l, t, 30, true); // a 30s ad
+  t = feed(l, t, 300, false); // 5 more minutes
+  assert.ok(Math.abs(l.total() - 30) < 0.5);
+  // An ad-free viewer at the same scene is at 900s.
+  assert.ok(Math.abs(l.content(t) - 900) < 0.5);
+  // Seeking to a content time lands after the break, not inside it.
+  assert.ok(Math.abs(l.stream(900) - t) < 0.5);
+  assert.strictEqual(l.stream(300), 300, "before the break nothing shifts");
+});
+
+test("adLedger holds content time still during an ad", () => {
+  const l = adLedger();
+  let t = feed(l, 0, 100, false);
+  t = feed(l, t, 10, true);
+  const mid = l.content(t);
+  t = feed(l, t, 10, true);
+  assert.ok(Math.abs(l.content(t) - mid) < 0.3);
+  assert.ok(Math.abs(mid - 100) < 0.5);
+});
+
+test("adLedger: re-watching a break after a rewind doesn't count it twice", () => {
+  const l = adLedger();
+  let t = feed(l, 0, 100, false);
+  t = feed(l, t, 20, true);
+  feed(l, t, 50, false);
+  // Rewind to just before the break and sit through it again.
+  t = feed(l, 99.75, 0.25, false);
+  t = feed(l, t, 20, true);
+  feed(l, t, 5, false);
+  assert.ok(Math.abs(l.total() - 20) < 0.5);
+});
+
+test("adLedger ignores a flash of ad chrome, and survives a reload", () => {
+  const l = adLedger();
+  let t = feed(l, 0, 100, false);
+  t = feed(l, t, 0.5, true);
+  t = feed(l, t, 10, false);
+  assert.strictEqual(l.total(), 0);
+  t = feed(l, t, 30, true);
+  feed(l, t, 5, false);
+  const again = adLedger(l.breaks());
+  assert.ok(Math.abs(again.content(200) - l.content(200)) < 1e-9);
+});
+
+test("describeWait names who is buffering and whose ad is playing", () => {
+  assert.strictEqual(describeWait(["Sam"]), "Sam to buffer");
+  assert.strictEqual(describeWait(["Kapil"], ["Kapil"]), "Kapil's ad to finish");
+  assert.strictEqual(describeWait(["Sam", "Kapil"], ["Kapil"]), "Sam to buffer and Kapil's ad to finish");
+  assert.strictEqual(describeWait(["A", "B"], ["A", "B"]), "A and B's ads to finish");
 });
 
 // ---- runner -----------------------------------------------------------------

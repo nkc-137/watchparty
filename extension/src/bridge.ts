@@ -32,6 +32,8 @@ export interface LocalStateMsg {
   content: ContentInfo | null;
   /** True while the player can't keep playing — see PlayerAdapter.isBuffering. */
   buffering: boolean;
+  /** True while an ad is playing instead of the title — see PlayerAdapter.isInAd. */
+  inAd: boolean;
   /** Local wall-clock time (ms) `position` was read at. */
   sampledAt: number;
 }

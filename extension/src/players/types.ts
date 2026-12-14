@@ -54,6 +54,13 @@ export interface PlayerAdapter {
    */
   consumeTimelineJump?(): boolean;
 
+  /**
+   * True while the player is showing an ad instead of the title. The room is
+   * held until it ends, and nothing this player does meanwhile is reported or
+   * corrected. Optional: sites without inserted ads never report one.
+   */
+  isInAd?(): boolean;
+
   // --- Optional robustness tuning (defaults keep Netflix's original behavior) ---
 
   /**

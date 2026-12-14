@@ -5,6 +5,13 @@
 
 export type PlaybackAction = "play" | "pause" | "seek";
 
+/**
+ * Why a member can't keep playing. "ad" is Prime's server-side ads: the
+ * member's player is busy with an ad break, so the room waits for it to end
+ * rather than carrying on with the title for everyone else.
+ */
+export type WaitReason = "buffering" | "ad";
+
 /** What a member is currently watching. Informational only. */
 export interface ContentInfo {
   /** Adapter/site name, e.g. "netflix", "prime". */
@@ -50,6 +57,8 @@ export interface SyncState {
 export interface HoldState {
   /** Display names of the members being waited on. */
   waiting: string[];
+  /** Which of `waiting` are sitting through an ad (the rest are buffering). */
+  ads?: string[];
   /** Position everyone should hold at, in seconds. */
   position: number;
 }
@@ -86,6 +95,8 @@ export interface Member {
   content?: ContentInfo | null;
   /** False while this member's player is buffering. Unknown counts as ready. */
   ready?: boolean;
+  /** Why the member isn't ready; absent while ready. */
+  waitingFor?: WaitReason;
 }
 
 export interface JoinRoomPayload {
@@ -126,8 +137,11 @@ export interface ClientToServerEvents {
   requestSync: () => void;
   /** Report what this member is watching; re-sent whenever it changes. */
   setContent: (info: ContentInfo) => void;
-  /** Report buffering state. Edge-triggered: only sent when it flips. */
-  setReady: (ready: boolean) => void;
+  /**
+   * Report whether our player can keep playing, and if not, why. Edge-triggered:
+   * only sent when either changes. A missing reason means "buffering".
+   */
+  setReady: (ready: boolean, reason?: WaitReason) => void;
 }
 
 export interface Reaction {

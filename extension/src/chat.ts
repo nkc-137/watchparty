@@ -18,8 +18,11 @@ export interface ChatUI {
   /** Render chat that was sent before we joined, above a divider. */
   addHistory(msgs: ChatMessage[]): void;
   setMembers(members: Member[]): void;
-  /** Show who the room is waiting to buffer, or clear it with null. */
-  setHold(waiting: string[] | null): void;
+  /**
+   * Show who the room is waiting on, or clear it with null. `ads` names those
+   * of `waiting` who are watching an ad rather than buffering.
+   */
+  setHold(waiting: string[] | null, ads?: string[]): void;
   setStatus(text: string): void;
   setLatency(ms: number | null): void;
   setConn(state: ConnState): void;
@@ -223,11 +226,9 @@ export function mountChat(handlers: ChatHandlers): ChatUI {
         .join(" · ");
       refreshLauncher();
     },
-    setHold(waiting) {
+    setHold(waiting, ads = []) {
       holding = !!waiting?.length;
-      holdEl.textContent = holding
-        ? `⏳ Waiting for ${waiting!.join(", ")} to buffer…`
-        : "";
+      holdEl.textContent = holding ? `⏳ Waiting for ${describeWait(waiting!, ads)}…` : "";
       holdEl.style.display = holding ? "block" : "none";
       refreshLauncher();
     },
@@ -259,4 +260,20 @@ export function mountChat(handlers: ChatHandlers): ChatUI {
       setTimeout(() => el.remove(), 2000);
     },
   };
+}
+
+/**
+ * "Sam to buffer", "Kapil's ad to finish", or both. Mirrors the server's chat
+ * line (server/src/app.ts describeWait) so banner and chat read the same.
+ */
+export function describeWait(waiting: string[], ads: string[] = []): string {
+  const list = (names: string[]) =>
+    names.length <= 1 ? names[0] ?? "" : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  const adSet = new Set(ads);
+  const buffering = waiting.filter((n) => !adSet.has(n));
+  const inAd = waiting.filter((n) => adSet.has(n));
+  const parts: string[] = [];
+  if (buffering.length) parts.push(`${list(buffering)} to buffer`);
+  if (inAd.length) parts.push(inAd.length === 1 ? `${inAd[0]}'s ad to finish` : `${list(inAd)}'s ads to finish`);
+  return parts.join(" and ");
 }

@@ -580,6 +580,103 @@ test("members carry readiness, and a joiner mid-hold is told about it", async ()
 });
 
 
+// ---- ad holds ---------------------------------------------------------------
+
+test("an ad mid-playback holds the room, says so, and labels the banner", async () => {
+  const host = await connect();
+  await join(host, { roomCode: "ad-hold", name: "Host" });
+  const viewer = await connect();
+  await join(viewer, { roomCode: "ad-hold", name: "Kapil" });
+  await startPlaying(host);
+
+  const said = waitFor(host, "chatMessage", (m: any) => m.system && /ad to finish/.test(m.text));
+  const held = waitFor(host, "hold");
+  viewer.emit("setReady", false, "ad");
+  const st = await held;
+  assert.deepStrictEqual(st.waiting, ["Kapil"]);
+  assert.deepStrictEqual(st.ads, ["Kapil"]);
+  assert.strictEqual((await said).text, "⏳ Waiting for Kapil's ad to finish…");
+
+  const released = waitFor(host, "holdRelease");
+  const over = waitFor(host, "chatMessage", (m: any) => m.system && /Ad's over/.test(m.text));
+  viewer.emit("setReady", true);
+  const r = await released;
+  assert.strictEqual(r.play, true);
+  assert.strictEqual(r.timedOut, false);
+  await over;
+});
+
+test("an ad is waited on far longer than buffering", async () => {
+  const app = createApp({ quiet: true, holdTimeoutMs: 100, adHoldTimeoutMs: 400 });
+  const port = await app.listen(0);
+  const url = `http://localhost:${port}`;
+  const mk = async (name: string): Promise<Client> => {
+    const c: Client = io(url, { transports: ["websocket"], forceNew: true });
+    await new Promise((r) => c.on("connect", r));
+    await new Promise((res) => c.emit("joinRoom", { roomCode: "t", name }, res));
+    return c;
+  };
+  const host = await mk("Host");
+  const viewer = await mk("Viewer");
+
+  viewer.emit("setReady", false, "ad");
+  await new Promise((r) => setTimeout(r, 60));
+  const t0 = Date.now();
+  host.emit("playbackEvent", { action: "play", position: 10, at: Date.now() });
+  const r: any = await new Promise((res) => host.on("holdRelease", res));
+  assert.strictEqual(r.timedOut, true);
+  assert.ok(Date.now() - t0 >= 350, "the buffering timeout must not apply to an ad");
+
+  host.disconnect();
+  viewer.disconnect();
+  await app.close();
+});
+
+test("an ad starting during a buffering hold joins the banner", async () => {
+  const host = await connect();
+  await join(host, { roomCode: "ad-mid-hold", name: "Host" });
+  const slow = await connect();
+  await join(slow, { roomCode: "ad-mid-hold", name: "Slow" });
+  const viewer = await connect();
+  await join(viewer, { roomCode: "ad-mid-hold", name: "Kapil" });
+
+  slow.emit("setReady", false);
+  await new Promise((r) => setTimeout(r, 60));
+  const held = waitFor(host, "hold");
+  host.emit("playbackEvent", { action: "play", position: 90, at: Date.now() });
+  await held;
+
+  const both = waitFor(host, "hold", (st: any) => st.waiting.length === 2);
+  viewer.emit("setReady", false, "ad");
+  const st = await both;
+  assert.deepStrictEqual(st.ads, ["Kapil"]);
+  assert.strictEqual(st.position, 90, "still parked where it was");
+
+  // The buffering member recovering doesn't release a room still in an ad.
+  const stillHeld = waitFor(host, "hold", (s: any) => s.waiting.length === 1);
+  const noRelease = expectNo(host, "holdRelease");
+  slow.emit("setReady", true);
+  assert.deepStrictEqual((await stillHeld).waiting, ["Kapil"]);
+  await noRelease;
+});
+
+test("host heartbeats don't restart the room during a hold", async () => {
+  const host = await connect();
+  await join(host, { roomCode: "ad-beats", name: "Host" });
+  const peer = await connect();
+  await join(peer, { roomCode: "ad-beats", name: "Peer" });
+  await startPlaying(host);
+
+  const held = waitFor(peer, "hold");
+  host.emit("setReady", false, "ad");
+  await held;
+
+  // A host in an ad still looks "playing"; that must not reach the room.
+  const noBeat = expectNo(peer, "syncState");
+  host.emit("syncState", { position: 130, playing: true, at: Date.now() });
+  await noBeat;
+});
+
 // ---- chat history -----------------------------------------------------------
 
 /** Send `texts` in order and resolve once the last has come back. */

@@ -16,6 +16,7 @@ import {
   ContentInfo,
   Member,
   SyncState,
+  WaitReason,
 } from "./protocol";
 import { mountChat, ChatUI } from "./chat";
 import { isOurMessage, ContentApi, ContentRequest } from "./messages";
@@ -68,6 +69,10 @@ const sampleAt = () => clock.now(local.sampledAt);
 let target: SyncState | null = null;
 // Whether the room is parked waiting on someone to buffer.
 let holding = false;
+// Whether our own player is showing an ad (Prime). While it is, the room is
+// held on our account, and we neither report nor obey playback: our position
+// is meaningless until the ad ends, and pausing or seeking an ad doesn't help.
+let localInAd = false;
 // Orders host heartbeats against playback events, so a stale beat can't undo a seek.
 const seqs = seqGate();
 
@@ -100,6 +105,7 @@ function steer(buffering: boolean) {
   const canSteer =
     !isHost &&
     !holding &&
+    !localInAd &&
     !buffering &&
     target?.playing &&
     local.playing &&
@@ -121,18 +127,23 @@ function steer(buffering: boolean) {
 // Latest member list.
 let members: Member[] = [];
 
-// Whether our own player can keep playing. Reported to the server only on a
-// flip, so a steady state costs nothing.
-let localReady = true;
+// Why our own player can't keep playing, or null if it can. Reported to the
+// server only on a change, so a steady state costs nothing.
+let localWait: WaitReason | null = null;
 // Rides out the brief re-buffer after a seek so it doesn't hold the room.
 const stall = stallDetector();
 
-/** Tell the server when our player starts or stops buffering. */
-function publishReady(buffering: boolean) {
-  const ready = stall.ready(buffering);
-  if (ready === localReady) return;
-  localReady = ready;
-  socket?.emit("setReady", ready);
+/**
+ * Tell the server when our player starts or stops buffering, or an ad starts
+ * or ends. An ad skips the stall grace: the room should stop the moment it
+ * starts, not let everyone else watch on for a second and a half.
+ */
+function publishReady(buffering: boolean, inAd: boolean) {
+  const stalled = !stall.ready(buffering);
+  const wait: WaitReason | null = inAd ? "ad" : stalled ? "buffering" : null;
+  if (wait === localWait) return;
+  localWait = wait;
+  socket?.emit("setReady", wait === null, wait ?? undefined);
 }
 
 /** Tell the server what we're watching whenever it changes. */
@@ -165,7 +176,8 @@ window.addEventListener("message", (ev) => {
     local.playing = data.playing;
     local.sampledAt = data.sampledAt;
     publishContent(data.content);
-    publishReady(data.buffering);
+    localInAd = data.inAd;
+    publishReady(data.buffering, data.inAd);
     noteCaughtUp();
     steer(data.buffering);
     return;
@@ -247,7 +259,7 @@ function connect(cfg: ConnParams) {
         ui?.setStatus(statusText());
         ui?.setConn("online");
         if (local.content) s.emit("setContent", local.content);
-        if (!localReady) s.emit("setReady", false);
+        if (localWait) s.emit("setReady", false, localWait);
         // Catch a late joiner up to the room's current position.
         if (res.state) {
           target = res.state;
@@ -269,6 +281,9 @@ function connect(cfg: ConnParams) {
     const ev: SyncState = { position: e.position, playing, at: e.at };
     target = ev;
     if (typeof e.seq === "number") seqs.received(e.seq);
+    // Mid-ad there is nothing to apply it to. The room is held on our
+    // account, and the hold's release brings us to wherever it ended up.
+    if (localInAd) return;
     apply(e.action, projected(ev, clock.now()));
   });
 
@@ -277,6 +292,7 @@ function connect(cfg: ConnParams) {
     // Sampled before the latest seek/play/pause took effect (ours included).
     if (!seqs.accepts(state)) return;
     target = state;
+    if (localInAd || holding) return; // nothing to correct while parked or in an ad
     const plan = planSync(
       { position: local.position, playing: local.playing },
       state,
@@ -309,15 +325,18 @@ function connect(cfg: ConnParams) {
   s.on("hold", (state) => {
     holding = true;
     target = { position: state.position, playing: false, at: clock.now() };
-    ui?.setHold(state.waiting);
-    apply("pause", state.position);
+    ui?.setHold(state.waiting, state.ads ?? []);
+    // If it's our ad being waited on, pausing it would only make the wait longer.
+    if (!localInAd) apply("pause", state.position);
   });
 
   s.on("holdRelease", (release) => {
     holding = false;
     target = { position: release.position, playing: release.play, at: clock.now() };
     ui?.setHold(null);
-    if (release.play) apply("play", release.position);
+    // A release that gave up on us mid-ad: we're already playing (the ad), and
+    // we rejoin through the host's heartbeats once it ends.
+    if (release.play && !localInAd) apply("play", release.position);
   });
 
   s.on("chatMessage", (msg) => ui?.addMessage(msg));
@@ -336,6 +355,9 @@ function connect(cfg: ConnParams) {
 
 /** Host: send our authoritative position, stamped with when it was read. */
 function broadcastState() {
+  // Mid-ad our position is the ad's, not the title's, and "playing" would
+  // start everyone else's title. The room is held meanwhile anyway.
+  if (localInAd) return;
   socket?.emit("syncState", {
     position: local.position,
     playing: local.playing,
@@ -371,7 +393,8 @@ function disconnect() {
 function teardown() {
   disconnect();
   members = [];
-  localReady = true;
+  localWait = null;
+  localInAd = false;
   target = null;
   holding = false;
   setRate(1);

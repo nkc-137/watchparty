@@ -123,8 +123,11 @@ function sample() {
   const paused = adapter.isPaused();
   const content = readContent();
   const buffering = adapter.isBuffering?.() ?? false;
+  const inAd = adapter.isInAd?.() ?? false;
   const now = Date.now();
-  const suppressed = now < suppressUntil;
+  // Mid-ad, whatever the player does (Prime pausing or skipping around the
+  // break, the viewer pausing the ad) is not something the room should follow.
+  const suppressed = now < suppressUntil || inAd;
 
   // Detect a manual seek: playback position jumped more than playback+tick
   // would explain. Measured against real elapsed time (timers get throttled in
@@ -159,6 +162,7 @@ function sample() {
     playing: !paused,
     content,
     buffering,
+    inAd,
     sampledAt: now,
   });
 

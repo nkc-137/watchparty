@@ -15,6 +15,7 @@ import {
   ServerToClientEvents,
   ChatMessage,
   ContentInfo,
+  HoldState,
 } from "./protocol";
 
 export interface AppOptions {
@@ -27,6 +28,12 @@ export interface AppOptions {
    * playing without them. Configurable so tests don't have to sleep.
    */
   holdTimeoutMs?: number;
+  /**
+   * The same, while someone is watching an ad. Ad breaks run for minutes where
+   * buffering takes seconds, so this is far longer; it still exists so a
+   * member stuck "in an ad" (say, a misread player) can't freeze the room.
+   */
+  adHoldTimeoutMs?: number;
   /**
    * Browser origins allowed to open a socket. Unset means the streaming sites
    * the extension runs on; "*" accepts anything (the pre-hardening behavior).
@@ -63,6 +70,22 @@ export function listNames(names: string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
+/**
+ * The chat line for a hold: "Sam to buffer", "Kapil's ad to finish", or both.
+ * `ads` is the subset of `waiting` that is watching an ad.
+ */
+export function describeWait(waiting: string[], ads: string[] = []): string {
+  const adSet = new Set(ads);
+  const buffering = waiting.filter((n) => !adSet.has(n));
+  const inAd = waiting.filter((n) => adSet.has(n));
+  const parts: string[] = [];
+  if (buffering.length) parts.push(`${listNames(buffering)} to buffer`);
+  if (inAd.length) {
+    parts.push(inAd.length === 1 ? `${inAd[0]}'s ad to finish` : `${listNames(inAd)}'s ads to finish`);
+  }
+  return parts.join(" and ");
+}
+
 /** Clamp a client-supplied ContentInfo to safe, bounded strings. */
 export function sanitizeContent(info: unknown): ContentInfo {
   const raw = (info ?? {}) as Partial<Record<keyof ContentInfo, unknown>>;
@@ -82,6 +105,7 @@ export function sanitizeContent(info: unknown): ContentInfo {
 export function createApp(opts: AppOptions = {}): RunningApp {
   const JOIN_SECRET = opts.joinSecret || "";
   const HOLD_TIMEOUT_MS = opts.holdTimeoutMs ?? 20_000;
+  const AD_HOLD_TIMEOUT_MS = opts.adHoldTimeoutMs ?? 180_000;
   const MAX_ROOM_SIZE = opts.maxRoomSize ?? 20;
   // Generous enough that no real movie night notices, tight enough that a
   // script can't drown the room.
@@ -145,6 +169,28 @@ export function createApp(opts: AppOptions = {}): RunningApp {
     if (room.hold) room.hold.timer = null;
   };
 
+  /** The hold banner as clients see it. */
+  const holdState = (room: Room, position: number): HoldState => {
+    const waiting = blockers(room);
+    return {
+      waiting: waiting.map((m) => m.name),
+      ads: waiting.filter((m) => m.waitingFor === "ad").map((m) => m.name),
+      position,
+    };
+  };
+
+  /** Give-up timer for the current blockers: long if anyone is in an ad. */
+  const armHoldTimer = (room: Room) => {
+    if (!room.hold) return;
+    clearHoldTimer(room);
+    const ad = blockers(room).some((m) => m.waitingFor === "ad");
+    room.hold.ad = ad;
+    room.hold.timer = setTimeout(
+      () => releaseHold(room, true),
+      ad ? AD_HOLD_TIMEOUT_MS : HOLD_TIMEOUT_MS
+    );
+  };
+
   /**
    * Park the room at `position` until everyone has buffered. Returns true if a
    * hold is in effect, which callers use to decide whether to relay a play.
@@ -153,23 +199,20 @@ export function createApp(opts: AppOptions = {}): RunningApp {
     const waiting = blockers(room);
     if (!waiting.length) return false;
 
-    const names = waiting.map((m) => m.name);
     const isNew = !room.hold;
     clearHoldTimer(room);
-    room.hold = {
-      position,
-      play: true,
-      timer: setTimeout(() => releaseHold(room, true), HOLD_TIMEOUT_MS),
-    };
+    room.hold = { position, play: true, timer: null, ad: false };
+    armHoldTimer(room);
     // The room is parked, so nothing is playing — a late joiner arriving now
     // should land paused at this position rather than chasing a moving target.
     if (room.lastState) {
       room.lastState = { ...room.lastState, position, playing: false, at: Date.now() };
     }
 
-    io.to(room.code).emit("hold", { waiting: names, position });
+    const st = holdState(room, position);
+    io.to(room.code).emit("hold", st);
     if (isNew) {
-      emitChat(room.code, systemMessage(`⏳ Waiting for ${listNames(names)} to buffer…`));
+      emitChat(room.code, systemMessage(`⏳ Waiting for ${describeWait(st.waiting, st.ads)}…`));
     }
     return true;
   };
@@ -182,7 +225,7 @@ export function createApp(opts: AppOptions = {}): RunningApp {
   function releaseHold(room: Room, timedOut: boolean, play = true) {
     if (!room.hold) return;
     clearHoldTimer(room);
-    const { position } = room.hold;
+    const { position, ad } = room.hold;
     room.hold = null;
 
     io.to(room.code).emit("holdRelease", { position, play, timedOut });
@@ -195,6 +238,8 @@ export function createApp(opts: AppOptions = {}): RunningApp {
       systemMessage(
         timedOut
           ? "Gave up waiting — resuming without everyone."
+          : ad
+          ? "Ad's over — resuming."
           : "Everyone's buffered — resuming."
       )
     );
@@ -208,11 +253,11 @@ export function createApp(opts: AppOptions = {}): RunningApp {
       releaseHold(room, false);
       return;
     }
+    // Someone started an ad mid-hold: they need far longer than buffering.
+    // (Only ever lengthened, so a flapping member can't keep resetting it.)
+    if (!room.hold.ad && waiting.some((m) => m.waitingFor === "ad")) armHoldTimer(room);
     // Still waiting, but on a different set of people — refresh the banner.
-    io.to(room.code).emit("hold", {
-      waiting: waiting.map((m) => m.name),
-      position: room.hold.position,
-    });
+    io.to(room.code).emit("hold", holdState(room, room.hold.position));
   };
 
   interface SocketData {
@@ -282,10 +327,7 @@ export function createApp(opts: AppOptions = {}): RunningApp {
       io.to(roomCode).emit("members", members);
       // A joiner arriving mid-hold needs the banner too.
       if (room.hold) {
-        socket.emit("hold", {
-          waiting: blockers(room).map((m) => m.name),
-          position: room.hold.position,
-        });
+        socket.emit("hold", holdState(room, room.hold.position));
       }
       emitSystem(roomCode, `${name} joined`);
       log(`[join] ${name} (${socket.id}) -> ${roomCode} host=${isHost}`);
@@ -305,22 +347,26 @@ export function createApp(opts: AppOptions = {}): RunningApp {
       io.to(room.code).emit("members", registry.memberList(room));
     });
 
-    socket.on("setReady", (ready) => {
+    socket.on("setReady", (ready, reason) => {
       if (!data.roomCode) return;
       const room = registry.get(data.roomCode);
       const me = room?.members.get(socket.id);
       if (!room || !me) return;
       const next = ready !== false;
-      if (me.ready === next) return; // edge-triggered; ignore repeats
+      const why = next ? undefined : reason === "ad" ? "ad" : "buffering";
+      if (me.ready === next && me.waitingFor === why) return; // edge-triggered; ignore repeats
       me.ready = next;
+      if (why) me.waitingFor = why;
+      else delete me.waitingFor;
       io.to(room.code).emit("members", registry.memberList(room));
 
-      if (!next) {
-        // Stalled mid-playback: park the room so nobody runs ahead.
-        if (room.lastState?.playing) beginHold(room, currentPosition(room));
+      // Already parked: just update who we're waiting on (and how long for).
+      if (room.hold) {
+        refreshHold(room);
         return;
       }
-      refreshHold(room);
+      // Stalled, or an ad started, mid-playback: park the room so nobody runs ahead.
+      if (!next && room.lastState?.playing) beginHold(room, currentPosition(room));
     });
 
     socket.on("playbackEvent", (event, ack) => {
@@ -376,6 +422,10 @@ export function createApp(opts: AppOptions = {}): RunningApp {
         // play / pause: relaying it would drag everyone back to where the room
         // just left. Dropping it costs nothing — the next beat is a second away.
         if (typeof state.seq === "number" && state.seq < room.seq) return;
+        // The room is parked; the hold, not the host's player, says where it
+        // is. A host watching an ad still reports "playing", and relaying that
+        // would start everyone else's title under the ad.
+        if (room.hold) return;
         room.lastState = state;
       }
       socket.to(data.roomCode).emit("syncState", state);

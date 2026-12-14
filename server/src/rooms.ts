@@ -10,6 +10,8 @@ export interface Hold {
   play: boolean;
   /** Fires if a member never reports ready, so a dead client can't freeze us. */
   timer: ReturnType<typeof setTimeout> | null;
+  /** Whether `timer` runs on the (longer) ad timeout. */
+  ad: boolean;
 }
 
 /**
@@ -108,12 +110,13 @@ export class RoomRegistry {
 
   /** Wire-safe view of the members (drops server-only bookkeeping). */
   memberList(room: Room): Member[] {
-    return [...room.members.values()].map(({ id, name, isHost, content, ready }) => ({
+    return [...room.members.values()].map(({ id, name, isHost, content, ready, waitingFor }) => ({
       id,
       name,
       isHost,
       content: content ?? null,
       ready: ready !== false,
+      ...(ready === false && waitingFor ? { waitingFor } : {}),
     }));
   }
 }
